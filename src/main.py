@@ -23,9 +23,11 @@ from dataclasses import dataclass
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 
+from src.access import Allowlist
 from src.agent.graph import AgentDeps, answer, build_agent_graph
 from src.cache.semantic_cache import SemanticCache
 from src.config import Settings
+from src.docs import build_docs_pipeline
 from src.embeddings import build_embedder
 from src.generation import AnthropicGenerator, ExtractiveGenerator, Generator
 from src.guards import RecentIds, SlidingWindowLimiter
@@ -36,6 +38,10 @@ log = logging.getLogger("laureles.agent")
 
 MAX_INPUT_CHARS = 1000  # tope de lo que se envía al recuperador / LLM
 NON_TEXT_REPLY = "Por ahora solo puedo leer mensajes de texto. ¿Podés escribirme tu consulta?"
+# Textos por defecto del modo documentos (se pueden cambiar con HANDOFF_ACK, UNAUTHORIZED_REPLY y RATE_LIMIT_REPLY).
+DOCS_HANDOFF_ACK = "No encontré eso en los documentos del Club. Pasé tu consulta a una persona de la Secretaría."
+DOCS_UNAUTHORIZED_REPLY = "Este número atiende consultas de socios registrados. Si sos socio, pedile a la Secretaría que te agregue."
+DOCS_RATE_LIMIT_REPLY = "Recibí muchos mensajes seguidos. Esperá un minuto y volvé a escribir."
 
 
 @dataclass(frozen=True)
@@ -72,27 +78,51 @@ def create_app(
             "Calibrar con `python -m scripts.evaluate`."
         )
 
-    entries = load_faq(settings.faq_path)
-    embedder = build_embedder(settings.embedder, faq_corpus(entries), settings.embedder_model)
+    docs_mode = settings.knowledge_mode == "docs"
+    if docs_mode:
+        if not settings.roster_path:
+            log.warning(
+                "Sin ROSTER_PATH: en las preguntas solo se enmascaran cédulas, teléfonos y correos; "
+                "los nombres de personas no."
+            )
+        docs = build_docs_pipeline(settings.docs_dir, settings.roster_path, settings.llm_model, generator)
+        corpus = [c.text for c in docs.retriever.chunks]
+        deps = AgentDeps(cache=None, docs=docs)  # el caché se completa abajo, con el embedder ya construido
+    else:
+        entries = load_faq(settings.faq_path)
+        corpus = faq_corpus(entries)
+        deps = None
+    embedder = build_embedder(settings.embedder, corpus, settings.embedder_model)
     cache = SemanticCache(
         embedder,
         threshold=settings.cache_threshold,
         ttl_seconds=settings.cache_ttl_seconds,
         max_entries=settings.cache_max_entries,
     )
-    graph = build_agent_graph(
-        AgentDeps(
+    if docs_mode:
+        deps.cache = cache
+    else:
+        deps = AgentDeps(
             cache=cache,
             retriever=FaqRetriever(entries, embedder),
             generator=generator or _default_generator(settings),
             confidence_threshold=settings.confidence_threshold,
         )
-    )
+    graph = build_agent_graph(deps)
+    allowlist = Allowlist.load(settings.allowlist_path) if settings.allowlist_path else None
+    if allowlist and settings.operator_wa_id:
+        allowlist.add(settings.operator_wa_id)  # el operador siempre puede escribir
+    if allowlist is None and docs_mode:
+        log.warning("Sin ALLOWLIST_PATH: el agente responde a cualquier número que le escriba.")
+    handoff_ack = settings.handoff_ack or (DOCS_HANDOFF_ACK if docs_mode else None)
+    unauthorized_reply = settings.unauthorized_reply or (DOCS_UNAUTHORIZED_REPLY if docs_mode else None)
+    rate_limit_reply = settings.rate_limit_reply or (DOCS_RATE_LIMIT_REPLY if docs_mode else None)
     wa = wa_client or WhatsAppClient(
         settings.access_token, settings.phone_number_id, settings.api_version
     )
     dedup = RecentIds()
     limiter = SlidingWindowLimiter(settings.rate_limit_per_minute)
+    notice_limiter = SlidingWindowLimiter(1)  # un aviso por minuto y remitente, para no abrir otro canal de gasto
     handoffs: deque[Handoff] = deque(maxlen=200)
 
     @asynccontextmanager
@@ -104,10 +134,24 @@ def create_app(
     app.state.handoffs = handoffs
     app.state.cache = cache
 
+    def _notice(to: str, text: str | None, kind: str) -> None:
+        """Aviso fijo (no autorizado / límite superado), como máximo uno por minuto y remitente."""
+        if not text or not notice_limiter.allow(f"{kind}:{to}"):
+            return
+        try:
+            wa.send_text(to, text)
+        except Exception as exc:
+            log.error("falló el aviso kind=%s error=%s", kind, type(exc).__name__)
+
     def process(msg: IncomingMessage) -> None:
         who = _anon(msg.wa_id)
+        if allowlist and not allowlist.allows(msg.wa_id):
+            log.warning("número no autorizado sender=%s", who)
+            _notice(msg.wa_id, unauthorized_reply, "unauth")
+            return
         if not limiter.allow(msg.wa_id):
             log.warning("límite de mensajes superado sender=%s", who)
+            _notice(msg.wa_id, rate_limit_reply, "rate")
             return
         try:
             if msg.text is None:
@@ -117,8 +161,8 @@ def create_app(
             log.info("procesado sender=%s source=%s confidence=%.2f", who, result.source, result.confidence)
             if result.requires_human:
                 handoffs.append(Handoff(time.time(), who, result.confidence))
-                if settings.handoff_ack:
-                    wa.send_text(msg.wa_id, settings.handoff_ack)
+                if handoff_ack:
+                    wa.send_text(msg.wa_id, handoff_ack)
                 if settings.operator_wa_id:
                     wa.send_text(
                         settings.operator_wa_id,

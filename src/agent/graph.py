@@ -2,7 +2,7 @@
 
     START ─► check_cache ─┬─ hit ───────────────────────────────────► END
                           └─ miss ─► retrieve ─► generate ─► evaluate_confidence ─┬─► respond  ─► END
-                                                                                  └─► escalate ─► END
+                              (modo documentos: docs en lugar de retrieve+generate) └─► escalate ─► END
 
 Supervisión humana: si no hay respuesta con sustento (el generador se abstuvo) o la confianza
 queda por debajo del umbral, el agente NO responde la consulta: la marca `requires_human`
@@ -21,6 +21,7 @@ from typing import Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from src.cache.semantic_cache import SemanticCache
+from src.docs import RagPipeline, format_reply
 from src.generation import Generator
 from src.privacy import looks_personal
 from src.retrieval import FaqRetriever, Hit
@@ -39,10 +40,13 @@ class AgentState(TypedDict, total=False):
 @dataclass
 class AgentDeps:
     cache: SemanticCache
-    retriever: FaqRetriever
-    generator: Generator
+    retriever: FaqRetriever | None = None
+    generator: Generator | None = None
     confidence_threshold: float = 0.8
     top_k: int = 3
+    # Modo documentos: reemplaza la recuperación y generación del FAQ por el RAG con citas verificadas.
+    # La decisión de derivar la toma el RAG (se abstiene o descarta la respuesta), no el umbral de similitud.
+    docs: RagPipeline | None = None
 
 
 @dataclass(frozen=True)
@@ -72,7 +76,16 @@ def build_agent_graph(deps: AgentDeps) -> Any:
         return {"cacheable": cacheable}
 
     def after_cache(state: AgentState) -> str:
-        return "done" if state.get("source") == "cache" else "retrieve"
+        if state.get("source") == "cache":
+            return "done"
+        return "docs" if deps.docs else "retrieve"
+
+    def answer_docs(state: AgentState) -> AgentState:
+        ans = deps.docs.ask(state["message"])
+        if ans.abstained or not ans.text:
+            return {"reply": None, "confidence": 0.0}
+        top = ans.retrieved[0].coverage if ans.retrieved else 0.0
+        return {"reply": format_reply(ans), "confidence": top}
 
     def retrieve(state: AgentState) -> AgentState:
         return {"hits": deps.retriever.search(state["message"], deps.top_k)}
@@ -86,6 +99,8 @@ def build_agent_graph(deps: AgentDeps) -> Any:
     def evaluate_confidence(state: AgentState) -> AgentState:
         """Política de supervisión humana: sin respuesta con sustento o con confianza
         por debajo del umbral, no se responde al socio."""
+        if deps.docs:  # en modo documentos, "sin respuesta" es la única razón para derivar
+            return {"requires_human": state.get("reply") is None}
         needs_human = state.get("reply") is None or state.get("confidence", 0.0) < deps.confidence_threshold
         return {"requires_human": needs_human}
 
@@ -105,14 +120,16 @@ def build_agent_graph(deps: AgentDeps) -> Any:
     g.add_node("check_cache", check_cache)
     g.add_node("retrieve", retrieve)
     g.add_node("generate", generate)
+    g.add_node("docs", answer_docs)
     g.add_node("evaluate_confidence", evaluate_confidence)
     g.add_node("respond", respond)
     g.add_node("escalate", escalate)
 
     g.add_edge(START, "check_cache")
-    g.add_conditional_edges("check_cache", after_cache, {"done": END, "retrieve": "retrieve"})
+    g.add_conditional_edges("check_cache", after_cache, {"done": END, "retrieve": "retrieve", "docs": "docs"})
     g.add_edge("retrieve", "generate")
     g.add_edge("generate", "evaluate_confidence")
+    g.add_edge("docs", "evaluate_confidence")
     g.add_conditional_edges("evaluate_confidence", route, {"respond": "respond", "escalate": "escalate"})
     g.add_edge("respond", END)
     g.add_edge("escalate", END)

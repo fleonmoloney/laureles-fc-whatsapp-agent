@@ -84,11 +84,52 @@ python -m scripts.evaluate --embedder minilm --evalset <mensajes reales etiqueta
 
 y elegir los umbrales con esa tabla, no con la de este README.
 
+## Modo documentos (estatuto y reglamentos)
+
+Con `KNOWLEDGE_MODE=docs` el agente contesta desde los documentos del Club en lugar del FAQ. Usa el RAG de
+`laureles-fc-medical-rag` (copia adaptada en `src/docs/`): fragmenta por artículo, **verifica en código** que cada
+cita apunte a un fragmento recuperado y que cada cifra esté en lo citado, y **se abstiene** si no hay sustento.
+Lo que no puede responder con sustento pasa a una persona.
+
+```
+mensaje ─► ¿número autorizado? ─no─► un aviso fijo por minuto, nada más
+              │ sí
+              ▼
+   límite por remitente ─► caché ─► RAG (anonimiza la pregunta, busca, verifica) ─┬─► respuesta + fuente + aviso
+                                                                                 └─► deriva a una persona
+```
+
+Una respuesta se ve así: el texto del artículo, `Fuente: estatuto_ejemplo, Art. 7, p. 2` y "Esto orienta; no
+reemplaza el texto oficial ni una consulta jurídica".
+
+```bash
+KNOWLEDGE_MODE=docs DOCS_DIR=data/club ALLOWLIST_PATH=autorizados.json \
+  uvicorn src.main:create_app --factory --port 8000       # además de las variables WHATSAPP_*
+```
+
+| Variable | Qué hace |
+|---|---|
+| `DOCS_DIR` | Carpeta con el estatuto y los reglamentos (`.txt` o `.md`). Se indexa en cada arranque. `data/club/` es **ficticio** |
+| `ALLOWLIST_PATH` | JSON con los números autorizados (`["59891111111"]` o `{"numbers": [...]}`; se comparan los dígitos). **Sin él, responde a cualquiera** y deja una advertencia en el registro. El operador siempre está autorizado. El archivo no se versiona |
+| `UNAUTHORIZED_REPLY`, `RATE_LIMIT_REPLY`, `HANDOFF_ACK` | Textos fijos; en modo documentos tienen valor por defecto. Se envía como máximo un aviso por minuto y remitente |
+| `ROSTER_PATH` | Padrón de personas a enmascarar en las preguntas (opcional, pero sin él los nombres no se enmascaran) |
+
+Qué cambia respecto del modo FAQ: la decisión de derivar la toma el RAG (abstención), no el umbral de similitud, y los
+avisos al socio por derivación, por límite superado y por número no autorizado tienen texto por defecto.
+
+**Medido y no medido.** El RAG con BM25 y los documentos ficticios del Club acierta el documento correcto en 18/18
+preguntas pero responde bien solo 9/18, con 8 falsas abstenciones por diferencias de palabras ("convocar" y
+"convocada"); ver el README de `laureles-fc-medical-rag`. Hasta medirlo con embeddings semánticos y con preguntas
+reales, en el piloto se deriva más de lo deseable. Tampoco se probó contra un número real de WhatsApp.
+
+**Copia, no dependencia.** `src/docs/` duplica código del repo del RAG. Si se corrige allá (fragmentación, verificación
+de cifras, palabras de cortesía), hay que traerlo acá.
+
 ## Ejecutar
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                                  # 75 pruebas, sin red ni claves
+pytest                                  # 87 pruebas, sin red ni claves
 
 cp .env.example .env                    # completar WHATSAPP_* y, opcionalmente, OPERATOR_WA_ID / HANDOFF_ACK
 set -a; source .env; set +a
@@ -114,7 +155,7 @@ de la respuesta debe existir en el contexto recuperado o se descarta.
 
 ## Qué se verificó y qué no
 
-**Verificado** (75 pruebas + ejecución real del servicio): firma y verificación del webhook, deduplicación,
+**Verificado** (87 pruebas + ejecución real del servicio): firma y verificación del webhook, deduplicación,
 límite por remitente, el grafo (caché, umbral, abstención, no cachear datos personales), caché (vencimiento,
 tope, concurrencia), generación con cliente simulado (incluida la defensa ante inyección de prompt), arranque
 con el mismo comando del `Dockerfile`. Se comprobó por mutación que las pruebas fallan si se rompe la firma,
