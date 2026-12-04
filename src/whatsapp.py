@@ -63,6 +63,18 @@ def parse_messages(payload: Any) -> list[IncomingMessage]:
     return out
 
 
+def describe_error(exc: Exception) -> str:
+    """Resumen apto para el registro: tipo y, si respondió Meta, estado HTTP y código de error.
+    No incluye el mensaje de Meta, que puede traer números de teléfono."""
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return type(exc).__name__
+    try:
+        code = exc.response.json()["error"]["code"]
+    except (ValueError, KeyError, TypeError):
+        code = "?"
+    return f"HTTP {exc.response.status_code} codigo_meta={code}"
+
+
 class WhatsAppClient:
     def __init__(
         self,
