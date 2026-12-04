@@ -31,8 +31,15 @@ from src.docs import build_docs_pipeline
 from src.embeddings import build_embedder
 from src.generation import AnthropicGenerator, ExtractiveGenerator, Generator
 from src.guards import RecentIds, SlidingWindowLimiter
+from src.llm import ChatClient, OpenAIDocsGenerator, OpenAIFaqGenerator, llm_config_from_env
 from src.retrieval import FaqRetriever, faq_corpus, load_faq
-from src.whatsapp import IncomingMessage, WhatsAppClient, parse_messages, verify_signature
+from src.whatsapp import (
+    IncomingMessage,
+    WhatsAppClient,
+    describe_error,
+    parse_messages,
+    verify_signature,
+)
 
 log = logging.getLogger("laureles.agent")
 
@@ -56,6 +63,9 @@ def _anon(wa_id: str) -> str:
 
 
 def _default_generator(settings: Settings) -> Generator:
+    llm = llm_config_from_env(os.environ)
+    if llm:
+        return OpenAIFaqGenerator(ChatClient(llm))
     if settings.llm_model and os.environ.get("ANTHROPIC_API_KEY"):
         import anthropic
 
@@ -85,7 +95,9 @@ def create_app(
                 "Sin ROSTER_PATH: en las preguntas solo se enmascaran cédulas, teléfonos y correos; "
                 "los nombres de personas no."
             )
-        docs = build_docs_pipeline(settings.docs_dir, settings.roster_path, settings.llm_model, generator)
+        llm = llm_config_from_env(os.environ) if generator is None else None
+        docs_generator = OpenAIDocsGenerator(ChatClient(llm)) if llm else generator
+        docs = build_docs_pipeline(settings.docs_dir, settings.roster_path, settings.llm_model, docs_generator)
         corpus = [c.text for c in docs.retriever.chunks]
         deps = AgentDeps(cache=None, docs=docs)  # el caché se completa abajo, con el embedder ya construido
     else:
@@ -141,7 +153,7 @@ def create_app(
         try:
             wa.send_text(to, text)
         except Exception as exc:
-            log.error("falló el aviso kind=%s error=%s", kind, type(exc).__name__)
+            log.error("falló el aviso kind=%s error=%s", kind, describe_error(exc))
 
     def process(msg: IncomingMessage) -> None:
         who = _anon(msg.wa_id)
@@ -171,7 +183,7 @@ def create_app(
             elif result.reply:
                 wa.send_text(msg.wa_id, result.reply)
         except Exception as exc:  # un mensaje defectuoso no debe tumbar el servicio
-            log.error("falló el procesamiento sender=%s error=%s", who, type(exc).__name__)
+            log.error("falló el procesamiento sender=%s error=%s", who, describe_error(exc))
 
     @app.get("/webhook")
     def verify(

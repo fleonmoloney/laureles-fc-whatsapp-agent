@@ -9,6 +9,17 @@ _EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 _LONG_NUMBER = re.compile(r"(?:\d[\s.\-]?){7,}")
 
 
+def mask_personal(text: str) -> str:
+    """Reemplaza correos y números largos antes de enviar un texto a un servicio externo."""
+    return _LONG_NUMBER.sub(_mask_number, _EMAIL.sub("[EMAIL]", text))
+
+
+def _mask_number(match: re.Match) -> str:
+    # El patrón puede arrastrar el separador final: se conserva.
+    found = match.group(0)
+    return "[NUMERO]" + found[len(found.rstrip(" .-\t\n")):]
+
+
 def looks_personal(text: str) -> bool:
     """True si el texto parece contener un email o un identificador numérico largo.
 

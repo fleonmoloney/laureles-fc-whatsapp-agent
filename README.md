@@ -125,11 +125,67 @@ reales, en el piloto se deriva más de lo deseable. Tampoco se probó contra un 
 **Copia, no dependencia.** `src/docs/` duplica código del repo del RAG. Si se corrige allá (fragmentación, verificación
 de cifras, palabras de cortesía), hay que traerlo acá.
 
+## Probar con un LLM gratuito y el número de prueba de Meta
+
+### 1. LLM (sin tocar WhatsApp)
+
+Se usa cualquier API compatible con OpenAI; las opciones están en `.env.example`.
+
+```bash
+pip install -r requirements-dev.txt
+cp .env.example .env        # completar LLM_PROVIDER, LLM_MODEL y la clave
+python -m scripts.probar_llm --umbral 0.3 --limite 3                 # ¿funcionan la clave y el modelo?
+python -m scripts.probar_llm --umbral 0.3 --out results/eval_llm.md  # los 35 mensajes
+```
+
+Leer las respuestas del informe y mirar en especial "respondido (debía derivarse)". Un servicio gratuito tiene
+límite de pedidos: los que fallan figuran como derivados y se cuentan como llamadas fallidas.
+
+### 2. Número de prueba
+
+En [developers.facebook.com](https://developers.facebook.com) (los nombres del panel pueden cambiar):
+
+1. Crear una app y agregarle el producto WhatsApp. Meta asigna un número emisor de prueba.
+2. En la pantalla de configuración de la API, agregar tu teléfono como destinatario (se confirma con un código) y
+   copiar a `.env` el token temporal, el *Phone Number ID* y la versión que muestra el ejemplo de `curl`.
+3. Copiar el *App Secret* (configuración básica de la app) y elegir un `WHATSAPP_VERIFY_TOKEN`.
+4. Para la prueba, en `.env`: `CONFIDENCE_THRESHOLD=0.3` y `HANDOFF_ACK="Tu consulta pasó a Secretaría."`.
+5. `python -m scripts.probar_whatsapp --a 598XXXXXXXX` debe hacer llegar el mensaje `hello_world`.
+6. Levantar el servicio y publicarlo con un túnel HTTPS, en dos terminales:
+
+   ```bash
+   uvicorn src.main:create_app --factory --port 8000 --env-file .env
+   cloudflared tunnel --url http://localhost:8000      # o: ngrok http 8000
+   ```
+
+7. En el panel, configurar el webhook con `https://<url-del-túnel>/webhook` y tu *verify token*, y suscribirse al
+   campo `messages`. Si no llega nada: `python -m scripts.probar_whatsapp --suscribir <ID de la cuenta de WhatsApp>`.
+8. Escribir desde tu teléfono al número de prueba.
+
+| Síntoma | Causa probable |
+|---|---|
+| `codigo_meta=190` | Token temporal vencido |
+| `codigo_meta=131030` | El teléfono no está en la lista de destinatarios de prueba |
+| El POST no aparece en el registro | Falta suscribirse a `messages`, o cambió la URL del túnel |
+| `401` en el POST | `WHATSAPP_APP_SECRET` equivocado |
+| `LLM respondió HTTP 401 / 404 / 429` | Clave / nombre del modelo / límite de pedidos |
+| Todo pasa a Secretaría | Umbral alto, o el LLM falla o se abstiene |
+
+Notas:
+
+- **`CONFIDENCE_THRESHOLD=0.3` es solo para la prueba.** Con TF-IDF deja pasar entradas del FAQ que no
+  corresponden; se confía en que el LLM responda `NO_SE`, y **eso hay que medirlo** con el paso 1. No usar ese
+  valor con el LLM apagado.
+- **Privacidad.** Antes de llamar al modelo se enmascaran correos, cédulas, teléfonos y números largos, pero
+  **no los nombres**. Los [términos de prueba de NVIDIA](https://assets.ngc.nvidia.com/products/api-catalog/legal/NVIDIA%20API%20Trial%20Terms%20of%20Service.pdf)
+  prohíben enviar datos personales y excluyen el uso en producción; OpenRouter advierte lo mismo en sus modelos
+  Nemotron gratuitos. Para socios reales hace falta otro servicio o un modelo propio.
+
 ## Ejecutar
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                                  # 87 pruebas, sin red ni claves
+pytest                                  # sin red ni claves
 
 cp .env.example .env                    # completar WHATSAPP_* y, opcionalmente, OPERATOR_WA_ID / HANDOFF_ACK
 set -a; source .env; set +a
@@ -155,7 +211,7 @@ de la respuesta debe existir en el contexto recuperado o se descarta.
 
 ## Qué se verificó y qué no
 
-**Verificado** (87 pruebas + ejecución real del servicio): firma y verificación del webhook, deduplicación,
+**Verificado** (116 pruebas + ejecución real del servicio): firma y verificación del webhook, deduplicación,
 límite por remitente, el grafo (caché, umbral, abstención, no cachear datos personales), caché (vencimiento,
 tope, concurrencia), generación con cliente simulado (incluida la defensa ante inyección de prompt), arranque
 con el mismo comando del `Dockerfile`. Se comprobó por mutación que las pruebas fallan si se rompe la firma,
@@ -165,7 +221,8 @@ el umbral de confianza o la exclusión de datos personales.
 - **Contra WhatsApp real.** El formato de eventos y de envío sigue la documentación de Meta según la conoce el
   autor y se contrastó con un resumen de terceros, no con la documentación oficial ni con un número de prueba.
 - **Embeddings semánticos** (`minilm`) y, por lo tanto, la calidad de los umbrales por defecto.
-- **El generador con LLM contra la API real** (solo con cliente simulado).
+- **El generador con LLM contra una API real** (Anthropic, NVIDIA u OpenRouter): solo con clientes y servidores
+  simulados. Tampoco los scripts `probar_llm` y `probar_whatsapp` contra los servicios reales.
 
 ## Limitaciones conocidas
 
